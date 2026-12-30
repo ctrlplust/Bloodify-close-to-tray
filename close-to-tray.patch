@@ -1,0 +1,162 @@
+diff --git a/app/bloodify/win/bloodify.c b/app/bloodify/win/bloodify.c
+index ca8cb9f..2caf47c 100644
+--- a/app/bloodify/win/bloodify.c
++++ b/app/bloodify/win/bloodify.c
+@@ -593,9 +593,121 @@ static void take_place(void) {
+ // How many copies the clipboard had seen when the person went to get a key; 0 while nobody does.
+ static DWORD g_copies;
+ 
++// ---- the tray icon: the X puts the window away here, a click on the icon brings it back
++
++#define TRAY_ID 1
++enum { TRAY_SHOW = 1, TRAY_QUIT = 2 };
++#ifndef NIN_SELECT
++#define NIN_SELECT (WM_USER + 0)
++#define NIN_KEYSELECT (WM_USER + 1)
++#endif
++#ifndef NOTIFYICON_VERSION_4
++#define NOTIFYICON_VERSION_4 4
++#endif
++
++static UINT g_tray_msg;     // our own message: the same number in every Bloodify, so a second start can click it
++static UINT g_tray_created; // Explorer says when the taskbar starts afresh
++static NOTIFYICONDATAW g_tray;
++static bool g_tray_added;
++static bool g_in_tray;
++static bool g_really_quitting;
++
++static void tray_add(HWND w) {
++    if (g_tray_added || !w) return;
++    memset(&g_tray, 0, sizeof g_tray);
++    g_tray.cbSize = sizeof g_tray;
++    g_tray.hWnd = w;
++    g_tray.uID = TRAY_ID;
++    g_tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
++    g_tray.uCallbackMessage = g_tray_msg;
++    // The program's own icon, as in the title bar.
++    int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
++    g_tray.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
++    if (!g_tray.hIcon) g_tray.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
++    wcscpy_s(g_tray.szTip, ARRAYSIZE(g_tray.szTip), L"Bloodify");
++    g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_tray) != FALSE;
++    if (g_tray_added) {
++        g_tray.uVersion = NOTIFYICON_VERSION_4;
++        Shell_NotifyIconW(NIM_SETVERSION, &g_tray);
++    }
++}
++static void tray_remove(void) {
++    if (!g_tray_added) return;
++    Shell_NotifyIconW(NIM_DELETE, &g_tray);
++    g_tray_added = false;
++    if (g_tray.hIcon) { DestroyIcon(g_tray.hIcon); g_tray.hIcon = NULL; }
++}
++static void bring_back(HWND w) {
++    if (!w) return;
++    if (g_in_tray) {
++        g_in_tray = false;
++        ShowWindow(w, SW_SHOW);
++        SetForegroundWindow(w);
++        vd_fit();
++        bl_wake();
++        tray_remove();
++    } else if (IsIconic(w)) {
++        ShowWindow(w, SW_RESTORE);
++        SetForegroundWindow(w);
++    } else {
++        SetForegroundWindow(w);
++    }
++}
++// The X (and Alt+F4) come here: the song and the window stay, the window is just out of sight.
++static void put_in_tray(HWND w) {
++    if (g_in_tray || !w) return;
++    keep_place();
++    g_in_tray = true;
++    tray_add(w);
++    ShowWindow(w, SW_HIDE);
++    if (atomic_exchange(&g_visible, false)) bl_wake();
++}
++static void quit_from_tray(HWND w) {
++    g_really_quitting = true;
++    tray_remove();
++    PostMessageW(w, WM_CLOSE, 0, 0);
++}
++static void tray_clicked(HWND w, LPARAM b) {
++    switch (LOWORD(b)) {
++    case NIN_SELECT:
++    case NIN_KEYSELECT:
++        bring_back(w);
++        break;
++    case WM_CONTEXTMENU: {
++        POINT pt;
++        if (!GetCursorPos(&pt)) break;
++        HMENU menu = CreatePopupMenu();
++        if (!menu) break;
++        AppendMenuW(menu, MF_STRING, TRAY_SHOW, L"Show Bloodify");
++        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
++        AppendMenuW(menu, MF_STRING, TRAY_QUIT, L"Quit Bloodify");
++        SetForegroundWindow(w);
++        UINT chosen = (UINT)TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, w, NULL);
++        DestroyMenu(menu);
++        PostMessageW(w, WM_NULL, 0, 0);
++        if (chosen == TRAY_SHOW) bring_back(w);
++        else if (chosen == TRAY_QUIT) quit_from_tray(w);
++        break;
++    }
++    default:
++        break;
++    }
++}
++
+ #define WAKE_TIMER 0xB100D
+ static LRESULT CALLBACK beside(HWND w, UINT m, WPARAM a, LPARAM b, UINT_PTR id, DWORD_PTR data) {
+     (void)id; (void)data;
++    // The X puts the window in the tray; the tray's Quit (or Windows going down) really closes it.
++    if (m == WM_CLOSE) {
++        if (g_really_quitting || GetSystemMetrics(SM_SHUTTINGDOWN)) { tray_remove(); return DefSubclassProc(w, m, a, b); }
++        put_in_tray(w);
++        return 0;
++    }
++    if (g_tray_msg && m == g_tray_msg) { tray_clicked(w, b); return 0; }
++    // Explorer started afresh: the icons it had are gone, ours is put back.
++    if (g_tray_created && m == g_tray_created && g_in_tray) { g_tray_added = false; tray_add(w); return 0; }
++    // Shown again (from the tray, or by a ShowWindow from outside): it draws once more.
++    if (m == WM_SHOWWINDOW && b) { if (atomic_exchange(&g_visible, true) != true) bl_wake(); }
+     if (m == WM_RBUTTONDOWN || m == WM_RBUTTONUP) {
+         // The toolkit leaves the right button alone. Here it goes the way of the left one: 4 is down, 5 is up, the place in
+         // sixteenths of a point, the button from bit 16 on.
+@@ -620,7 +732,7 @@ static LRESULT CALLBACK beside(HWND w, UINT m, WPARAM a, LPARAM b, UINT_PTR id,
+         g_thumb_window = NULL;
+         ReleaseSRWLockExclusive(&g_thumb_lock);
+     }
+-    if (m == WM_DESTROY) { bl_quitting(); KillTimer(w, WAKE_TIMER); atomic_store(&g_host, 0); keep_place(); g_window = NULL; }
++    if (m == WM_DESTROY) { tray_remove(); bl_quitting(); KillTimer(w, WAKE_TIMER); atomic_store(&g_host, 0); keep_place(); g_window = NULL; }
+     if (m == WM_SIZE && atomic_exchange(&g_visible, a != SIZE_MINIMIZED) != (a != SIZE_MINIMIZED)) bl_wake();
+     if (m == WM_SIZE && a != SIZE_MINIMIZED) vd_fit();
+     if (m == WM_ENTERSIZEMOVE || m == WM_EXITSIZEMOVE) { atomic_store(&g_pulled, m == WM_ENTERSIZEMOVE); bl_wake(); }
+@@ -632,6 +744,8 @@ int32_t bl_setup(uint64_t host) {
+     atomic_store(&g_host, host);
+     g_window = ui_win_hwnd_for_host(host);
+     if (!g_window) return 0;
++    g_tray_msg = RegisterWindowMessageW(L"BloodifyTrayCallback");
++    g_tray_created = RegisterWindowMessageW(L"TaskbarCreated");
+     SetWindowSubclass(g_window, beside, 1, 0);
+     g_taskbar_created = RegisterWindowMessageW(L"TaskbarButtonCreated");
+     // The title bar and taskbar's hover both need an icon. Use the program's own resource rather than rely on the loose
+@@ -655,8 +769,9 @@ int32_t bl_alone(void) {
+     if (GetLastError() != ERROR_ALREADY_EXISTS) return 1;
+     HWND w = FindWindowW(L"BloodUiWindowClass", L"Bloodify");
+     if (!w) return 0;
+-    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+-    SetForegroundWindow(w);
++    // The first Bloodify may be minimized or put away in the tray: the same click as on its icon brings it back.
++    if (!g_tray_msg) g_tray_msg = RegisterWindowMessageW(L"BloodifyTrayCallback");
++    PostMessageW(w, g_tray_msg, 0, (LPARAM)MAKELPARAM(NIN_SELECT, TRAY_ID));
+     return 0;
+ }
+ 
+@@ -832,4 +947,4 @@ double bl_cpu(void) {
+ // Memory that was freed but kept for later goes back to Windows.
+ void bl_give_back(void) { HeapCompact(GetProcessHeap(), 0); }
+ // End the window loop; ordinary thread teardown follows it.
+-void bl_leave(void) { keep_place(); bl_quitting(); }
++void bl_leave(void) { tray_remove(); keep_place(); bl_quitting(); }
